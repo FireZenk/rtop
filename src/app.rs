@@ -1,0 +1,143 @@
+//! Application state, and what each event does to it.
+
+use std::io;
+use std::time::Duration;
+
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::event::{Event, EventLoop};
+use crate::system::{Host, Snapshot};
+use crate::ui;
+
+/// Refresh intervals `+` and `-` step through, fastest first.
+const TICK_RATES_MS: [u64; 5] = [250, 500, 1000, 2000, 5000];
+const DEFAULT_RATE: usize = 2;
+
+#[derive(Debug)]
+pub struct App {
+    pub host: Host,
+    pub snapshot: Snapshot,
+    /// Samples taken so far; drives the footer spinner.
+    pub ticks: usize,
+    pub paused: bool,
+    rate: usize,
+    running: bool,
+}
+
+impl App {
+    pub fn new() -> Self {
+        Self::with(Host::detect(), Snapshot::take())
+    }
+
+    pub fn with(host: Host, snapshot: Snapshot) -> Self {
+        Self {
+            host,
+            snapshot,
+            ticks: 0,
+            paused: false,
+            rate: DEFAULT_RATE,
+            running: true,
+        }
+    }
+
+    pub fn run(mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        let mut events = EventLoop::new();
+        while self.running {
+            terminal.draw(|frame| ui::draw(frame, &self))?;
+            match events.next(self.tick_rate())? {
+                Event::Tick => self.on_tick(),
+                Event::Key(key) => self.on_key(key),
+                Event::Resize => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn tick_rate(&self) -> Duration {
+        Duration::from_millis(TICK_RATES_MS[self.rate])
+    }
+
+    fn on_tick(&mut self) {
+        if !self.paused {
+            self.snapshot = Snapshot::take();
+            self.ticks = self.ticks.wrapping_add(1);
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent) {
+        match key.code {
+            // Raw mode swallows the usual SIGINT, so Ctrl-C has to be handled here.
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.running = false;
+            }
+            KeyCode::Char('q') | KeyCode::Esc => self.running = false,
+            KeyCode::Char('p') | KeyCode::Char(' ') => self.paused = !self.paused,
+            KeyCode::Char('+') | KeyCode::Char('=') => self.rate = self.rate.saturating_sub(1),
+            KeyCode::Char('-') => self.rate = (self.rate + 1).min(TICK_RATES_MS.len() - 1),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> App {
+        let host = Host {
+            name: "box".into(),
+            os: "TestOS 1.0".into(),
+            arch: "x86_64".into(),
+        };
+        App::with(host, Snapshot::default())
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn quits_on_q_esc_and_ctrl_c() {
+        for key in [
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            let mut app = app();
+            app.on_key(key);
+            assert!(!app.running, "{key:?} should quit");
+        }
+    }
+
+    #[test]
+    fn plain_c_does_not_quit() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.running);
+    }
+
+    #[test]
+    fn pause_freezes_sampling() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('p'));
+        app.on_tick();
+        assert_eq!(app.ticks, 0);
+        press(&mut app, KeyCode::Char('p'));
+        app.on_tick();
+        assert_eq!(app.ticks, 1);
+    }
+
+    #[test]
+    fn refresh_rate_stays_within_bounds() {
+        let mut app = app();
+        for _ in 0..10 {
+            press(&mut app, KeyCode::Char('+'));
+        }
+        assert_eq!(app.tick_rate(), Duration::from_millis(250));
+        for _ in 0..10 {
+            press(&mut app, KeyCode::Char('-'));
+        }
+        assert_eq!(app.tick_rate(), Duration::from_millis(5000));
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "rtop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A tiny, good-looking system monitor for your terminal"
+authors = ["Jorge Garrido"]
+license = "MIT"
+repository = "https://github.com/FireZenk/rtop"
+readme = "README.md"
+keywords = ["tui", "monitor", "system", "top", "ratatui"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+ratatui = "0.30"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

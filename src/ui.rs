@@ -6,7 +6,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 
 use crate::app::App;
 
@@ -15,6 +15,11 @@ const MIN_HEIGHT: u16 = 16;
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
+/// Narrowest and widest a core gauge gets before the grid changes its number of columns.
+const MIN_GAUGE_WIDTH: u16 = 11;
+const MAX_GAUGE_WIDTH: u16 = 48;
+const GAUGE_SPACING: u16 = 2;
+
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -37,7 +42,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Layout::vertical([Constraint::Percentage(50), Constraint::Fill(1)]).areas(left);
 
     draw_header(frame, header, app);
-    draw_placeholder(frame, cpu, "cpu", Color::Green);
+    draw_cpu(frame, cpu, app);
     draw_placeholder(frame, memory, "memory", Color::Magenta);
     draw_placeholder(frame, network, "network", Color::Blue);
     draw_placeholder(frame, processes, "processes", Color::Yellow);
@@ -81,6 +86,94 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     ]);
     frame.render_widget(host, left);
     frame.render_widget(stats, right);
+}
+
+fn draw_cpu(frame: &mut Frame, area: Rect, app: &App) {
+    let cores = &app.snapshot.cores;
+    let mut block = panel("cpu", Color::Green).padding(Padding::horizontal(1));
+    if let Some(total) = app.snapshot.cpu {
+        let title = vec![
+            format!(" {} cores ", cores.len()).fg(MUTED),
+            format!("{total:.0}% ").fg(usage_color(total)).bold(),
+        ];
+        block = block.title(Line::from(title).right_aligned());
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if cores.is_empty() {
+        let row = inner.centered_vertically(Constraint::Length(1));
+        frame.render_widget(Line::from("not available").fg(MUTED).centered(), row);
+        return;
+    }
+
+    let (columns, rows) = gauge_grid(cores.len(), inner);
+    let slots = columns * rows;
+    // When some cores don't fit, the last slot says how many are missing.
+    let shown = if cores.len() > slots {
+        slots.saturating_sub(1)
+    } else {
+        cores.len()
+    };
+    let label_width = (cores.len() - 1).to_string().len();
+    let cells = Layout::horizontal(vec![Constraint::Fill(1); columns])
+        .spacing(GAUGE_SPACING)
+        .split(inner);
+    let cell = |slot: usize| Rect {
+        y: inner.y + (slot % rows) as u16,
+        height: 1,
+        ..cells[slot / rows]
+    };
+
+    for (index, &usage) in cores.iter().enumerate().take(shown) {
+        let area = cell(index);
+        let label = format!("{index:>label_width$} ");
+        let percent = format!(" {usage:>3.0}%");
+        let bar_width = (area.width as usize).saturating_sub(label.len() + percent.len());
+        let (filled, track) = gauge_bar(usage, bar_width);
+        let gauge = Line::from(vec![
+            label.fg(MUTED),
+            filled.fg(usage_color(usage)),
+            track.fg(MUTED),
+            percent.into(),
+        ]);
+        frame.render_widget(gauge, area);
+    }
+    if shown < cores.len() {
+        let more = format!("+{} more", cores.len() - shown);
+        frame.render_widget(Line::from(more).fg(MUTED), cell(shown));
+    }
+}
+
+/// Columns and rows for `count` gauges: as few columns as the height allows, without letting the
+/// bars get too long to compare or too short to read.
+fn gauge_grid(count: usize, area: Rect) -> (usize, usize) {
+    let height = area.height.max(1) as usize;
+    let most = ((area.width + GAUGE_SPACING) / (MIN_GAUGE_WIDTH + GAUGE_SPACING)).max(1) as usize;
+    let comfortable = area.width.div_ceil(MAX_GAUGE_WIDTH + GAUGE_SPACING) as usize;
+    let columns = count
+        .div_ceil(height)
+        .max(comfortable)
+        .clamp(1, most.min(count.max(1)));
+    (columns, count.div_ceil(columns).min(height))
+}
+
+/// The filled part of a bar and the empty track after it, in half-cell steps.
+fn gauge_bar(usage: f32, width: usize) -> (String, String) {
+    let halves = (usage.clamp(0.0, 100.0) / 100.0 * (width * 2) as f32).round() as usize;
+    let mut filled = "━".repeat(halves / 2);
+    if halves % 2 == 1 {
+        filled.push('╸');
+    }
+    (filled, "─".repeat(width - halves.div_ceil(2)))
+}
+
+fn usage_color(usage: f32) -> Color {
+    match usage {
+        ..50.0 => Color::Green,
+        ..80.0 => Color::Yellow,
+        _ => Color::Red,
+    }
 }
 
 /// Stands in for a panel until its widget exists.
@@ -146,9 +239,13 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
-    use crate::system::{Host, Snapshot};
+    use crate::system::{Host, Sampler, Snapshot};
 
     fn render(width: u16, height: u16, paused: bool) -> String {
+        render_cores(width, height, paused, vec![0.0, 25.0, 62.5, 100.0])
+    }
+
+    fn render_cores(width: u16, height: u16, paused: bool, cores: Vec<f32>) -> String {
         let host = Host {
             name: "box".into(),
             os: "TestOS 1.0".into(),
@@ -157,8 +254,10 @@ mod tests {
         let snapshot = Snapshot {
             uptime: Some(93_780),
             load: Some([0.5, 1.25, 2.0]),
+            cpu: (!cores.is_empty()).then_some(47.0),
+            cores,
         };
-        let mut app = App::with(host, snapshot);
+        let mut app = App::with(host, Sampler::default(), snapshot);
         app.paused = paused;
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| draw(frame, &app)).unwrap();
@@ -195,6 +294,51 @@ mod tests {
     fn survives_tiny_terminals() {
         assert!(render(30, 8, false).contains("30x8, need 60x16"));
         render(1, 1, false);
+    }
+
+    #[test]
+    fn shows_a_gauge_per_core() {
+        let screen = render(80, 24, false);
+        for text in ["4 cores 47%", "0 ─", "─   0%", "━ 100%", " 25%"] {
+            assert!(screen.contains(text), "missing {text:?} in\n{screen}");
+        }
+    }
+
+    #[test]
+    fn counts_the_cores_that_do_not_fit() {
+        let screen = render_cores(MIN_WIDTH, MIN_HEIGHT, false, vec![50.0; 12]);
+        assert!(screen.contains("11 ━"), "{screen}");
+        assert!(!screen.contains("more"), "{screen}");
+
+        let screen = render_cores(MIN_WIDTH, MIN_HEIGHT, false, vec![50.0; 128]);
+        assert!(screen.contains("+117 more"), "{screen}");
+    }
+
+    #[test]
+    fn says_when_there_are_no_cpu_readings() {
+        assert!(render_cores(80, 24, false, vec![]).contains("not available"));
+    }
+
+    #[test]
+    fn grid_prefers_few_columns() {
+        let area = |width, height| Rect::new(0, 0, width, height);
+        assert_eq!(gauge_grid(4, area(40, 6)), (1, 4));
+        assert_eq!(gauge_grid(12, area(40, 6)), (2, 6));
+        assert_eq!(gauge_grid(12, area(150, 20)), (3, 4));
+        assert_eq!(gauge_grid(1, area(150, 20)), (1, 1));
+    }
+
+    #[test]
+    fn bar_fills_in_half_cells() {
+        let bar = |usage| {
+            let (filled, track) = gauge_bar(usage, 4);
+            filled + &track
+        };
+        assert_eq!(bar(0.0), "────");
+        assert_eq!(bar(12.5), "╸───");
+        assert_eq!(bar(50.0), "━━──");
+        assert_eq!(bar(100.0), "━━━━");
+        assert_eq!(bar(140.0), "━━━━");
     }
 
     #[test]

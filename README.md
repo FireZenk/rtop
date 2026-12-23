@@ -10,7 +10,7 @@ CPU, memory, network and processes on one screen, in a single small binary. Buil
 ## Features
 
 - [x] App skeleton and event loop — a header with host, OS, load average and uptime, the panel layout, adjustable refresh rate and pause; sleeps between ticks instead of spinning, and always gives you your terminal back, even after a panic
-- [ ] Per-core CPU gauges
+- [x] Per-core CPU gauges — one bar per logical core, green to red as it gets busy, in a grid that adapts to the terminal size, with the total in the panel title
 - [ ] CPU history chart
 - [ ] Memory and swap gauges
 - [ ] Network rx/tx chart

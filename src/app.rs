@@ -7,7 +7,7 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::event::{Event, EventLoop};
-use crate::system::{Host, Snapshot};
+use crate::system::{Host, Sampler, Snapshot};
 use crate::ui;
 
 /// Refresh intervals `+` and `-` step through, fastest first.
@@ -21,21 +21,25 @@ pub struct App {
     /// Samples taken so far; drives the footer spinner.
     pub ticks: usize,
     pub paused: bool,
+    sampler: Sampler,
     rate: usize,
     running: bool,
 }
 
 impl App {
     pub fn new() -> Self {
-        Self::with(Host::detect(), Snapshot::take())
+        let mut sampler = Sampler::new();
+        let snapshot = sampler.sample();
+        Self::with(Host::detect(), sampler, snapshot)
     }
 
-    pub fn with(host: Host, snapshot: Snapshot) -> Self {
+    pub fn with(host: Host, sampler: Sampler, snapshot: Snapshot) -> Self {
         Self {
             host,
             snapshot,
             ticks: 0,
             paused: false,
+            sampler,
             rate: DEFAULT_RATE,
             running: true,
         }
@@ -60,7 +64,7 @@ impl App {
 
     fn on_tick(&mut self) {
         if !self.paused {
-            self.snapshot = Snapshot::take();
+            self.snapshot = self.sampler.sample();
             self.ticks = self.ticks.wrapping_add(1);
         }
     }
@@ -90,7 +94,7 @@ mod tests {
             os: "TestOS 1.0".into(),
             arch: "x86_64".into(),
         };
-        App::with(host, Snapshot::default())
+        App::with(host, Sampler::default(), Snapshot::default())
     }
 
     fn press(app: &mut App, code: KeyCode) {

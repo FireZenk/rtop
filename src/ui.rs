@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 
 use crate::app::App;
+use crate::history::History;
 
 const MIN_WIDTH: u16 = 60;
 const MIN_HEIGHT: u16 = 16;
@@ -19,6 +20,12 @@ const MUTED: Color = Color::DarkGray;
 const MIN_GAUGE_WIDTH: u16 = 11;
 const MAX_GAUGE_WIDTH: u16 = 48;
 const GAUGE_SPACING: u16 = 2;
+/// The history chart is left out when the gauges leave it less than this.
+const MIN_CHART_WIDTH: u16 = 20;
+const AXIS_WIDTH: u16 = 5;
+
+/// Braille dots of the left and right half of a cell, bottom to top.
+const BRAILLE_DOTS: [[u32; 4]; 2] = [[0x40, 0x04, 0x02, 0x01], [0x80, 0x20, 0x10, 0x08]];
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -107,7 +114,83 @@ fn draw_cpu(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let (columns, rows) = gauge_grid(cores.len(), inner);
+    let chart_width = chart_width(cores.len(), inner);
+    let [chart, gauges] =
+        Layout::horizontal([Constraint::Length(chart_width), Constraint::Fill(1)])
+            .spacing(if chart_width > 0 { GAUGE_SPACING } else { 0 })
+            .areas(inner);
+    if chart_width > 0 {
+        draw_history(frame, chart, &app.cpu_history);
+    }
+    draw_cores(frame, gauges, cores);
+}
+
+/// Width of the history chart: half the panel, or whatever the gauges for `count` cores can
+/// spare. Zero when that is too little to be worth it.
+fn chart_width(count: usize, area: Rect) -> u16 {
+    let columns = count.div_ceil(area.height.max(1) as usize);
+    let gauges = columns * (MIN_GAUGE_WIDTH + GAUGE_SPACING) as usize;
+    let spare = (area.width as usize).saturating_sub(gauges) as u16;
+    match spare.min((area.width - area.width.min(GAUGE_SPACING)) / 2) {
+        width if width < MIN_CHART_WIDTH => 0,
+        width => width,
+    }
+}
+
+/// Draws percentages as a filled area, two samples per column, with the latest at the right edge.
+fn draw_history(frame: &mut Frame, area: Rect, history: &History) {
+    let [axis, plot] =
+        Layout::horizontal([Constraint::Length(AXIS_WIDTH), Constraint::Fill(1)]).areas(area);
+    for (label, y) in [("100%", axis.top()), ("  0%", axis.bottom() - 1)] {
+        let row = Rect {
+            y,
+            height: 1,
+            ..axis
+        };
+        frame.render_widget(label.fg(MUTED), row);
+    }
+
+    let (width, height) = (plot.width as usize, plot.height as usize);
+    let rows = plot.rows().rev().enumerate().map(|(row, area)| {
+        let dots: String = (0..width)
+            .rev()
+            .map(|column| {
+                let level = |age| history.ago(age).map_or(0, |usage| dots_high(usage, height));
+                area_cell([level(column * 2 + 1), level(column * 2)], row)
+            })
+            .collect();
+        // Each row takes the color of the usage it stands for.
+        let usage = (row as f32 + 0.5) / height as f32 * 100.0;
+        (dots.fg(usage_color(usage)), area)
+    });
+    for (dots, area) in rows {
+        frame.render_widget(dots, area);
+    }
+}
+
+/// Height in dots of a percentage in a chart of `height` rows. An idle CPU still gets one dot, to
+/// tell it from the time before there were samples.
+fn dots_high(usage: f32, height: usize) -> usize {
+    let dots = (height * 4) as f32;
+    (usage.clamp(0.0, 100.0) / 100.0 * dots).round().max(1.0) as usize
+}
+
+/// The cell of a filled area chart at `row`, counted from the bottom, for the two heights in dots
+/// that share it.
+fn area_cell(levels: [usize; 2], row: usize) -> char {
+    let mut dots = 0;
+    for (level, column) in levels.into_iter().zip(BRAILLE_DOTS) {
+        let filled = level.saturating_sub(row * 4).min(4);
+        dots |= column[..filled].iter().sum::<u32>();
+    }
+    match dots {
+        0 => ' ',
+        dots => char::from_u32(0x2800 + dots).unwrap_or(' '),
+    }
+}
+
+fn draw_cores(frame: &mut Frame, area: Rect, cores: &[f32]) {
+    let (columns, rows) = gauge_grid(cores.len(), area);
     let slots = columns * rows;
     // When some cores don't fit, the last slot says how many are missing.
     let shown = if cores.len() > slots {
@@ -118,9 +201,9 @@ fn draw_cpu(frame: &mut Frame, area: Rect, app: &App) {
     let label_width = (cores.len() - 1).to_string().len();
     let cells = Layout::horizontal(vec![Constraint::Fill(1); columns])
         .spacing(GAUGE_SPACING)
-        .split(inner);
+        .split(area);
     let cell = |slot: usize| Rect {
-        y: inner.y + (slot % rows) as u16,
+        y: area.y + (slot % rows) as u16,
         height: 1,
         ..cells[slot / rows]
     };
@@ -317,6 +400,42 @@ mod tests {
     #[test]
     fn says_when_there_are_no_cpu_readings() {
         assert!(render_cores(80, 24, false, vec![]).contains("not available"));
+    }
+
+    #[test]
+    fn charts_the_cpu_history() {
+        let screen = render(80, 24, false);
+        // One sample so far: a single column of dots, 47% of the way up.
+        assert!(screen.contains("│ 100% "), "{screen}");
+        assert!(screen.contains("│   0% "), "{screen}");
+        assert_eq!(screen.matches('⢸').count(), 2, "{screen}");
+        assert_eq!(screen.matches('⢠').count(), 0, "{screen}");
+        assert_eq!(screen.matches('⢰').count(), 1, "{screen}");
+    }
+
+    #[test]
+    fn chart_only_takes_what_the_gauges_can_spare() {
+        let area = |width, height| Rect::new(0, 0, width, height);
+        assert_eq!(chart_width(4, area(76, 6)), 37);
+        assert_eq!(chart_width(24, area(76, 6)), 24);
+        assert_eq!(chart_width(12, area(56, 3)), 0);
+        assert_eq!(chart_width(1024, area(56, 3)), 0);
+    }
+
+    #[test]
+    fn chart_height_follows_usage() {
+        assert_eq!(dots_high(0.0, 5), 1);
+        assert_eq!(dots_high(50.0, 5), 10);
+        assert_eq!(dots_high(100.0, 5), 20);
+        assert_eq!(dots_high(140.0, 5), 20);
+    }
+
+    #[test]
+    fn area_fills_from_the_bottom() {
+        assert_eq!(area_cell([4, 4], 0), '⣿');
+        assert_eq!(area_cell([1, 2], 0), '⣠');
+        assert_eq!(area_cell([5, 9], 1), '⣸');
+        assert_eq!(area_cell([4, 4], 1), ' ');
     }
 
     #[test]

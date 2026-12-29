@@ -7,6 +7,7 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::event::{Event, EventLoop};
+use crate::history::History;
 use crate::system::{Host, Sampler, Snapshot};
 use crate::ui;
 
@@ -18,6 +19,8 @@ const DEFAULT_RATE: usize = 2;
 pub struct App {
     pub host: Host,
     pub snapshot: Snapshot,
+    /// Total CPU usage of every snapshot so far, 0 to 100.
+    pub cpu_history: History,
     /// Samples taken so far; drives the footer spinner.
     pub ticks: usize,
     pub paused: bool,
@@ -34,9 +37,12 @@ impl App {
     }
 
     pub fn with(host: Host, sampler: Sampler, snapshot: Snapshot) -> Self {
+        let mut cpu_history = History::default();
+        cpu_history.extend(snapshot.cpu);
         Self {
             host,
             snapshot,
+            cpu_history,
             ticks: 0,
             paused: false,
             sampler,
@@ -65,6 +71,7 @@ impl App {
     fn on_tick(&mut self) {
         if !self.paused {
             self.snapshot = self.sampler.sample();
+            self.cpu_history.extend(self.snapshot.cpu);
             self.ticks = self.ticks.wrapping_add(1);
         }
     }
@@ -130,6 +137,19 @@ mod tests {
         press(&mut app, KeyCode::Char('p'));
         app.on_tick();
         assert_eq!(app.ticks, 1);
+    }
+
+    #[test]
+    fn remembers_cpu_usage_from_the_first_snapshot() {
+        let snapshot = Snapshot {
+            cpu: Some(42.0),
+            ..Snapshot::default()
+        };
+        let mut app = App::with(app().host, Sampler::new(), snapshot);
+        assert_eq!(app.cpu_history.ago(0), Some(42.0));
+        app.on_tick();
+        assert_eq!(app.cpu_history.ago(0), app.snapshot.cpu);
+        assert_eq!(app.cpu_history.ago(1), Some(42.0));
     }
 
     #[test]

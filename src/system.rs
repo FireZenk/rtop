@@ -22,6 +22,30 @@ impl Host {
     }
 }
 
+/// How much of something is taken, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    pub used: u64,
+    pub total: u64,
+}
+
+impl Usage {
+    /// Used share, 0 to 100. Nothing out of nothing counts as 0.
+    pub fn percent(self) -> f32 {
+        match self.total {
+            0 => 0.0,
+            total => (self.used as f64 / total as f64 * 100.0) as f32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Memory {
+    pub ram: Usage,
+    /// The total is 0 on a machine without swap.
+    pub swap: Usage,
+}
+
 /// Readings taken on every tick. `None` means the platform doesn't report it.
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
@@ -32,10 +56,11 @@ pub struct Snapshot {
     pub cpu: Option<f32>,
     /// Usage of each logical core, 0 to 100. Empty if the platform doesn't report it.
     pub cores: Vec<f32>,
+    pub memory: Option<Memory>,
 }
 
 /// Takes the snapshots. CPU usage is measured between two readings, so the handle lives as long
-/// as the app does. The default one has no handle and reports no CPU.
+/// as the app does. The default one has no handle and reports neither CPU nor memory.
 #[derive(Debug, Default)]
 pub struct Sampler {
     system: Option<System>,
@@ -66,6 +91,18 @@ impl Sampler {
             if !snapshot.cores.is_empty() {
                 snapshot.cpu = Some(system.global_cpu_usage());
             }
+            system.refresh_memory();
+            let memory = Memory {
+                ram: Usage {
+                    used: system.used_memory(),
+                    total: system.total_memory(),
+                },
+                swap: Usage {
+                    used: system.used_swap(),
+                    total: system.total_swap(),
+                },
+            };
+            snapshot.memory = (memory.ram.total > 0).then_some(memory);
         }
         snapshot
     }
@@ -82,5 +119,21 @@ mod tests {
         for usage in snapshot.cores.into_iter().chain(snapshot.cpu) {
             assert!((0.0..=100.0).contains(&usage), "{usage} is out of range");
         }
+    }
+
+    #[test]
+    fn reads_memory_in_range() {
+        let memory = Sampler::new().sample().memory.unwrap();
+        assert!(memory.ram.used > 0);
+        assert!(memory.ram.used <= memory.ram.total);
+        assert!(memory.swap.used <= memory.swap.total);
+    }
+
+    #[test]
+    fn percent_of_nothing_is_zero() {
+        let percent = |used, total| Usage { used, total }.percent();
+        assert_eq!(percent(0, 0), 0.0);
+        assert_eq!(percent(1, 4), 25.0);
+        assert_eq!(percent(u64::MAX, u64::MAX), 100.0);
     }
 }

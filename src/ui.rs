@@ -10,6 +10,7 @@ use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 
 use crate::app::App;
 use crate::history::History;
+use crate::system::Usage;
 
 const MIN_WIDTH: u16 = 60;
 const MIN_HEIGHT: u16 = 16;
@@ -23,6 +24,8 @@ const GAUGE_SPACING: u16 = 2;
 /// The history chart is left out when the gauges leave it less than this.
 const MIN_CHART_WIDTH: u16 = 20;
 const AXIS_WIDTH: u16 = 5;
+/// Height of the memory panel with one line per gauge; it never gets less.
+const MIN_MEMORY_HEIGHT: u16 = 4;
 
 /// Braille dots of the left and right half of a cell, bottom to top.
 const BRAILLE_DOTS: [[u32; 4]; 2] = [[0x40, 0x04, 0x02, 0x01], [0x80, 0x20, 0x10, 0x08]];
@@ -45,12 +48,13 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Layout::vertical([Constraint::Percentage(40), Constraint::Fill(1)]).areas(body);
     let [left, processes] =
         Layout::horizontal([Constraint::Percentage(40), Constraint::Fill(1)]).areas(lower);
+    let memory_height = (left.height / 2).max(MIN_MEMORY_HEIGHT);
     let [memory, network] =
-        Layout::vertical([Constraint::Percentage(50), Constraint::Fill(1)]).areas(left);
+        Layout::vertical([Constraint::Length(memory_height), Constraint::Fill(1)]).areas(left);
 
     draw_header(frame, header, app);
     draw_cpu(frame, cpu, app);
-    draw_placeholder(frame, memory, "memory", Color::Magenta);
+    draw_memory(frame, memory, app);
     draw_placeholder(frame, network, "network", Color::Blue);
     draw_placeholder(frame, processes, "processes", Color::Yellow);
     draw_footer(frame, footer, app);
@@ -109,9 +113,7 @@ fn draw_cpu(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(block, area);
 
     if cores.is_empty() {
-        let row = inner.centered_vertically(Constraint::Length(1));
-        frame.render_widget(Line::from("not available").fg(MUTED).centered(), row);
-        return;
+        return draw_notice(frame, inner, "not available");
     }
 
     let chart_width = chart_width(cores.len(), inner);
@@ -251,6 +253,57 @@ fn gauge_bar(usage: f32, width: usize) -> (String, String) {
     (filled, "─".repeat(width - halves.div_ceil(2)))
 }
 
+fn draw_memory(frame: &mut Frame, area: Rect, app: &App) {
+    let block = panel("memory", Color::Magenta).padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let Some(memory) = app.snapshot.memory else {
+        return draw_notice(frame, inner, "not available");
+    };
+
+    // With room to spare each gauge gets a second line for the amounts, then a gap.
+    let (height, gap) = match inner.height {
+        ..4 => (1, 0),
+        4 => (2, 0),
+        _ => (2, 1),
+    };
+    let [ram, swap] = Layout::vertical([Constraint::Length(height); 2])
+        .spacing(gap)
+        .areas(inner);
+    draw_usage(frame, ram, "ram", memory.ram);
+    draw_usage(frame, swap, "swap", memory.swap);
+}
+
+/// Draws a gauge for an amount of memory: in one line, or in two with the amounts above the bar.
+fn draw_usage(frame: &mut Frame, area: Rect, label: &str, usage: Usage) {
+    let percent = usage.percent();
+    let color = usage_color(percent);
+    let share = match usage.total {
+        0 => " none".fg(MUTED),
+        _ => format!(" {percent:>3.0}%").into(),
+    };
+
+    if area.height < 2 {
+        let label = format!("{label:<4} ");
+        let bar_width = (area.width as usize).saturating_sub(label.len() + share.width());
+        let (filled, track) = gauge_bar(percent, bar_width);
+        let gauge = vec![label.fg(MUTED), filled.fg(color), track.fg(MUTED), share];
+        frame.render_widget(Line::from(gauge), area);
+        return;
+    }
+
+    let [text, bar] = Layout::vertical([Constraint::Length(1); 2]).areas(area);
+    let mut amounts = vec![format!("{label:<4} ").fg(MUTED)];
+    if usage.total > 0 {
+        amounts.push(format_usage(usage).into());
+    }
+    frame.render_widget(Line::from(amounts), text);
+    frame.render_widget(Line::from(share).right_aligned(), text);
+    let (filled, track) = gauge_bar(percent, bar.width as usize);
+    frame.render_widget(Line::from(vec![filled.fg(color), track.fg(MUTED)]), bar);
+}
+
 fn usage_color(usage: f32) -> Color {
     match usage {
         ..50.0 => Color::Green,
@@ -264,8 +317,13 @@ fn draw_placeholder(frame: &mut Frame, area: Rect, title: &str, color: Color) {
     let block = panel(title, color);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let row = inner.centered_vertically(Constraint::Length(1));
-    frame.render_widget(Line::from("coming soon").fg(MUTED).centered(), row);
+    draw_notice(frame, inner, "coming soon");
+}
+
+/// Fills a panel that has nothing to show with a line saying why.
+fn draw_notice(frame: &mut Frame, area: Rect, text: &str) {
+    let row = area.centered_vertically(Constraint::Length(1));
+    frame.render_widget(Line::from(text).fg(MUTED).centered(), row);
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
@@ -308,6 +366,19 @@ fn format_uptime(seconds: u64) -> String {
     }
 }
 
+/// Used and total amounts, both in the unit that suits the total.
+fn format_usage(usage: Usage) -> String {
+    const UNITS: [&str; 3] = ["MiB", "GiB", "TiB"];
+    let mut scale = f64::from(1 << 20);
+    let mut unit = 0;
+    while usage.total as f64 >= scale * 1024.0 && unit + 1 < UNITS.len() {
+        scale *= 1024.0;
+        unit += 1;
+    }
+    let [used, total] = [usage.used, usage.total].map(|bytes| bytes as f64 / scale);
+    format!("{used:.1} / {total:.1} {}", UNITS[unit])
+}
+
 fn format_rate(rate: Duration) -> String {
     if rate < Duration::from_secs(1) {
         format!("{}ms", rate.as_millis())
@@ -322,23 +393,53 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
-    use crate::system::{Host, Sampler, Snapshot};
+    use crate::system::{Host, Memory, Sampler, Snapshot};
+
+    const GIB: u64 = 1 << 30;
 
     fn render(width: u16, height: u16, paused: bool) -> String {
         render_cores(width, height, paused, vec![0.0, 25.0, 62.5, 100.0])
     }
 
     fn render_cores(width: u16, height: u16, paused: bool, cores: Vec<f32>) -> String {
-        let host = Host {
-            name: "box".into(),
-            os: "TestOS 1.0".into(),
-            arch: "x86_64".into(),
-        };
         let snapshot = Snapshot {
             uptime: Some(93_780),
             load: Some([0.5, 1.25, 2.0]),
             cpu: (!cores.is_empty()).then_some(47.0),
             cores,
+            memory: Some(memory(2 * GIB)),
+        };
+        render_snapshot(width, height, paused, snapshot)
+    }
+
+    fn render_memory(width: u16, height: u16, memory: Option<Memory>) -> String {
+        let snapshot = Snapshot {
+            cores: vec![0.0],
+            memory,
+            ..Snapshot::default()
+        };
+        render_snapshot(width, height, false, snapshot)
+    }
+
+    /// 12 of 16 GiB of RAM in use, and a quarter of the swap.
+    fn memory(swap_total: u64) -> Memory {
+        Memory {
+            ram: Usage {
+                used: 12 * GIB,
+                total: 16 * GIB,
+            },
+            swap: Usage {
+                used: swap_total / 4,
+                total: swap_total,
+            },
+        }
+    }
+
+    fn render_snapshot(width: u16, height: u16, paused: bool, snapshot: Snapshot) -> String {
+        let host = Host {
+            name: "box".into(),
+            os: "TestOS 1.0".into(),
+            arch: "x86_64".into(),
         };
         let mut app = App::with(host, Sampler::default(), snapshot);
         app.paused = paused;
@@ -403,6 +504,37 @@ mod tests {
     }
 
     #[test]
+    fn shows_memory_and_swap_amounts() {
+        let screen = render_memory(80, 24, Some(memory(2 * GIB)));
+        for text in [
+            "ram  12.0 / 16.0 GiB",
+            " 75% │",
+            "swap 0.5 / 2.0 GiB",
+            " 25% │",
+        ] {
+            assert!(screen.contains(text), "missing {text:?} in\n{screen}");
+        }
+    }
+
+    #[test]
+    fn small_terminals_get_one_line_per_memory_gauge() {
+        let screen = render_memory(MIN_WIDTH, MIN_HEIGHT, Some(memory(2 * GIB)));
+        assert!(screen.contains("ram  ━━━"), "{screen}");
+        assert!(screen.contains("swap ━"), "{screen}");
+        assert!(!screen.contains("GiB"), "{screen}");
+    }
+
+    #[test]
+    fn says_when_there_is_no_swap_or_memory_reading() {
+        for (width, height) in [(MIN_WIDTH, MIN_HEIGHT), (80, 24)] {
+            let screen = render_memory(width, height, Some(memory(0)));
+            assert!(screen.contains(" none │"), "{screen}");
+            let screen = render_memory(width, height, None);
+            assert!(screen.contains("not available"), "{screen}");
+        }
+    }
+
+    #[test]
     fn charts_the_cpu_history() {
         let screen = render(80, 24, false);
         // One sample so far: a single column of dots, 47% of the way up.
@@ -458,6 +590,15 @@ mod tests {
         assert_eq!(bar(50.0), "━━──");
         assert_eq!(bar(100.0), "━━━━");
         assert_eq!(bar(140.0), "━━━━");
+    }
+
+    #[test]
+    fn formats_usage_in_the_unit_of_the_total() {
+        let format = |used, total| format_usage(Usage { used, total });
+        assert_eq!(format(0, 512 << 20), "0.0 / 512.0 MiB");
+        assert_eq!(format(512 << 20, GIB), "0.5 / 1.0 GiB");
+        assert_eq!(format(GIB, 1024 * GIB), "0.0 / 1.0 TiB");
+        assert_eq!(format(0, 2048 * 1024 * GIB), "0.0 / 2048.0 TiB");
     }
 
     #[test]
